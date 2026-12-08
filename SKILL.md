@@ -98,6 +98,10 @@ node "$SKILL_DIR/wave.mjs" teardown-out/v8.mp4 --timeline "$SKILL_DIR/sims/v8-fi
 
 `--size` is the CSS layout and `--dpr` multiplies it: 1600 x 900 at 1.2 gives 1920 x 1080. Capture prints the GPU it got; a software renderer means the GPU flags in `paths.mjs` did not take.
 
+## Narrated explainers (required workflow when narration is requested)
+
+Use [the narration workflow](docs/narration.md) instead of manually guessing voiceover timestamps. Prepare the actual audio and alignment, declare named semantic cues, implement each scene's deterministic target/action adapter and source-time anchors, render via `--narration`, and inspect `--stills cues` plus the final audio/video. Prefer simple Malayalam with English technical terms for Malayalam videos. Verify every cue against the actual speech, the physical model and phone-size subtitles; regenerate timing if narration changes. Do not claim narration synchronization without a rendered review. Existing non-narrated and music-driven workflows remain unchanged.
+
 ## Review loop
 
 You cannot watch the video; you can look at frames. Never report a machine as done without reading sheets of the current render.
