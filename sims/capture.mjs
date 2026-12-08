@@ -8,6 +8,7 @@
 //        (--size is the layout in CSS px; --dpr multiplies the output: 1080x1350
 //         at the default 4/3 gives a 1440x1800 video. Default 60 fps, crf 16.)
 //        [--music music/track.mp3 [--music-start auto|SEC] [--no-sync] [--lufs -21]] [--crf 21]
+//        [--narration timeline.json [--music bed.mp3] [--sfx score.wav]] [--stills cues]
 //        [--still 12.5]   (--still: one PNG, no video)
 //        [--stills 0,4,9,14 --cols 3]               (tiled review sheet, every tile labelled t=)
 //        [--stills beats [--timeline f.json]]       (one tile per timeline beat, +0.3 s so motion settles)
@@ -17,12 +18,13 @@
 //   that exposes window.seek(seconds) and freezes its clock on ?render
 //   (motion-effects, vox-explainer, milestone-reveal, model-showdown). An .html
 //   needs --to <seconds> unless it sets window.DURATION.
-import {spawn} from 'node:child_process';
+import {spawn, execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {CHROMIUM, CHROMIUM_ARGS, DIST, FFMPEG, OUT, PYTHON, playwright} from '../paths.mjs';
+import {CHROMIUM, CHROMIUM_ARGS, DIST, FFMPEG, FFPROBE, OUT, PYTHON, playwright} from '../paths.mjs';
 
+import {narrationFrame} from './narration.mjs';
 const {chromium} = playwright();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -47,14 +49,25 @@ const [W, H] = opt('size', '1080x1350').split('x').map(Number);
 const config = opt('config') ? JSON.parse(fs.readFileSync(opt('config'), 'utf8')) : {};
 // --music <file> [--music-start auto|SECONDS]: analyse the track (sims/beats.py),
 // cut the window so the drop lands ~40% in, and give the beat map to the director.
+const narrationFile = opt('narration');
+const narration = narrationFile ? JSON.parse(fs.readFileSync(narrationFile,'utf8')) : null;
+const voice = narration ? path.resolve(path.dirname(narrationFile), narration.audio) : null;
+const sfx = opt('sfx');
+if(sfx && !narration) throw new Error('--sfx requires --narration');
+if(narration) {
+  if(narration.version!==1 || !Number.isFinite(narration.duration) || narration.duration<=0) throw new Error('Invalid narration timeline');
+  const actual=Number(execFileSync(FFPROBE,['-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',voice],{encoding:'utf8'}).trim());
+  if(!Number.isFinite(actual)||Math.abs(actual-narration.duration)>0.08)throw new Error('Narration audio duration differs from timeline; regenerate alignment');
+  config.narration=narration;
+  config.beats=null;
+}
 const music = opt('music');
 let beats = null;
-if (music) {
+if (music && !narration) {
   const dur = Number(opt('to', config.duration ?? 30)) - Number(opt('from', 0));
   const ms = opt('music-start', 'auto');
   const cache = path.join(OUT, 'beats', `${path.basename(music).replace(/\.[^.]+$/, '')}-${ms}-${dur}.json`);
   fs.mkdirSync(path.dirname(cache), {recursive: true});
-  const {execFileSync} = await import('node:child_process');
   if (!fs.existsSync(cache) || fs.statSync(cache).mtimeMs < fs.statSync(music).mtimeMs) {
     execFileSync(PYTHON, ['-I', path.join(HERE, 'beats.py'), music, '--duration', String(dur), '--start', ms, '-o', cache], {stdio: 'inherit'});
   }
@@ -98,8 +111,22 @@ const info = await page.evaluate((seek) => {
 }, SEEK);
 console.log(`gpu: ${info.gpu}`);
 // One entry point for both contracts: a sim's SIM.render(t) or a page's seek(t).
-const draw = (t) => page.evaluate(([x, seek]) => (seek ? window.seek(x) : window.SIM.render(x)), [t, SEEK]);
-const end = Number(opt('to', info.duration));
+const sourceDuration = narration?.sourceDuration ?? info.duration;
+if(narration && (!Number.isFinite(sourceDuration)||sourceDuration<=0)) throw new Error('Narration requires a finite source duration');
+if(narration?.sourceDuration!=null && Number.isFinite(info.duration) && narration.sourceDuration>info.duration+0.001)throw new Error('Narration sourceDuration exceeds simulation duration');
+const draw = (t) => page.evaluate(([x, seek, state]) => {
+  if(seek) window.seek(x,state); else window.SIM.render(x,state);
+  if(state) {
+    let sub=document.getElementById('__narration_caption');
+    if(!sub) {
+      sub=document.createElement('div'); sub.id='__narration_caption';
+      sub.style.cssText='position:fixed;left:7%;right:7%;bottom:12%;z-index:2147483646;text-align:center;color:white;font:600 clamp(18px,3.6vw,48px)/1.35 "Noto Sans Malayalam",sans-serif;pointer-events:none;white-space:pre-wrap;text-shadow:0 2px 5px #000;';
+      const span=document.createElement('span');span.style.cssText='background:rgba(0,0,0,.75);padding:.18em .35em;box-decoration-break:clone;-webkit-box-decoration-break:clone;border-radius:.2em;';sub.appendChild(span);document.body.appendChild(sub);
+    }
+    sub.firstChild.textContent=state.caption;sub.style.display=state.caption?'block':'none';
+  }
+}, [narration ? narrationFrame(narration,t,sourceDuration).sourceTime : t, SEEK, narration ? narrationFrame(narration,t,sourceDuration) : null]);
+const end = Number(opt('to', narration?.duration ?? info.duration));
 if (!Number.isFinite(end)) {
   console.error('no duration: pass --to <seconds> or set window.DURATION in the page');
   process.exit(1);
@@ -107,6 +134,10 @@ if (!Number.isFinite(end)) {
 
 // --stills: a list, `beats` (every number in the timeline, +0.3 s), or `every:<step>`.
 const stillTimes = (arg) => {
+  if(arg==='cues') {
+    if(!narration)throw new Error('--stills cues requires --narration');
+    return [0,...narration.cues.flatMap(c=>[c.spokenStart,(c.start+c.end)/2,c.end])];
+  }
   if (arg === 'beats') {
     const file = opt('timeline', path.join(HERE, name, 'timeline.json'));
     const tl = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -175,8 +206,10 @@ if (still !== undefined) {
 const fps = Number(opt('fps', 60));
 const from = Number(opt('from', 0));
 const to = end;
+if(!Number.isFinite(from)||!Number.isFinite(fps)||fps<=0||from<0||to<=from||(narration&&to>narration.duration+0.001))throw new Error('Invalid capture range or fps');
 const frames = Math.round((to - from) * fps);
-const silent = music ? out.replace(/\.mp4$/, '-silent.mp4') : out;
+if(frames<1)throw new Error('Capture is shorter than one frame');
+const silent = (music || narration) ? out.replace(/\.mp4$/, '-silent.mp4') : out;
 
 const ff = spawn(
   FFMPEG,
@@ -192,11 +225,27 @@ for (let i = 0; i < frames; i++) {
   if (i % fps === 0) process.stdout.write(`\r${i}/${frames} frames  ${((Date.now() - t0) / 1000).toFixed(0)} s`);
 }
 ff.stdin.end();
-await new Promise((r) => ff.on('close', r));
+await new Promise((r,j) => ff.on('close', c=>c===0?r():j(new Error('Video encoding failed'))));
 await browser.close();
 console.log(`\r${frames}/${frames} frames  ${((Date.now() - t0) / 1000).toFixed(0)} s`);
 
-if (music) {
+if(narration) {
+  const len=frames/fps;
+  const args=['-loglevel','error','-y','-i',silent,'-ss',String(from),'-i',voice];
+  const filters=['[1:a]loudnorm=I=-16:TP=-2:LRA=7,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration='+len+'[voice]'];
+  const streams=['[voice]']; let input=2;
+  for(const [file,gain,offset] of [[music,0.12,0],[sfx,0.25,from]]) {
+    if(!file)continue;
+    args.push('-ss',String(offset),'-i',file);
+    const label='bed'+input;
+    filters.push('['+input+':a]aresample=48000,aformat=channel_layouts=stereo,volume='+gain+',apad,atrim=duration='+len+'['+label+']');
+    streams.push('['+label+']');input++;
+  }
+  filters.push(streams.join('')+'amix=inputs='+streams.length+':normalize=0,alimiter=limit=0.8:latency=1[a]');
+  args.push('-filter_complex',filters.join(';'),'-map','0:v','-map','[a]','-c:v','copy','-c:a','aac','-b:a','256k','-t',String(len),'-movflags','+faststart',out);
+  await new Promise((r,j)=>spawn(FFMPEG,args,{stdio:'inherit'}).on('error',j).on('close',c=>c===0?r():j(new Error('Narration mux failed'))));
+  fs.rmSync(silent);
+} else if (music) {
   await new Promise((r, j) =>
     spawn(
       FFMPEG,

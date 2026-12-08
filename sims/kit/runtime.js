@@ -98,10 +98,10 @@ export async function runSim(defaults, setup) {
   const dir = createDirector(app, cfg);
   // The sim and HUD run on warped time (hero lands on the drop); the
   // director's cuts, punches and story run on real (music) time.
-  const draw = (t) => {
-    const tw = dir.warp(t);
+  const draw = (t, narration = null) => {
+    const tw = narration ? t : dir.warp(t);
     dir.pre(t);
-    const info = sim.render(tw, dir.beat(t)) || {};
+    const info = sim.render(tw, dir.beat(t), narration) || {};
     hud.render(tw, Math.round(t * cfg.fps), info);
     dir.post(t, info);
   };
@@ -121,9 +121,9 @@ export async function runSim(defaults, setup) {
     duration: cfg.duration,
     fps: cfg.fps,
     ready: true,
-    render: (t) => {
+    render: (t, narration = null) => {
       cur = t;
-      draw(t);
+      draw(t, narration);
     },
   };
   if (capture) {
